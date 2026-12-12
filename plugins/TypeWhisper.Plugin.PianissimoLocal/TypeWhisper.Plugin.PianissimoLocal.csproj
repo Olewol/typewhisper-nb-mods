@@ -1,0 +1,36 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <Version>1.0.0</Version>
+    <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../src/TypeWhisper.PluginSDK/TypeWhisper.PluginSDK.csproj" />
+    <!-- VersionOverride pins the version the staging target copies Windows natives from,
+         so both win-x64 and win-arm64 onnxruntime.dll land in the package on any build OS. -->
+    <PackageReference Include="Microsoft.ML.OnnxRuntime" VersionOverride="1.32.0" />
+    <Content Include="manifest.json;THIRD-PARTY-NOTICES.md" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+  <Target Name="StagePortablePackage" AfterTargets="Build">
+    <PropertyGroup>
+      <PackageDirectory>$(MSBuildProjectDirectory)/bin/$(Configuration)/portable-host/Plugins/no.olewol.typewhisper.pianissimo-local/</PackageDirectory>
+      <OnnxRuntimePackage>$(NuGetPackageRoot)microsoft.ml.onnxruntime\1.32.0\</OnnxRuntimePackage>
+    </PropertyGroup>
+    <ItemGroup>
+      <PackageFile Include="$(TargetDir)*.dll;$(TargetDir)$(TargetName).deps.json;$(ProjectDir)manifest.json;$(ProjectDir)THIRD-PARTY-NOTICES.md" Exclude="$(TargetDir)TypeWhisper.PluginSDK.dll" />
+    </ItemGroup>
+    <Copy SourceFiles="@(PackageFile)" DestinationFolder="$(PackageDirectory)" />
+    <ItemGroup>
+      <RuntimeFile Include="$(TargetDir)runtimes/**/*" Exclude="$(TargetDir)runtimes/linux*/**/*;$(TargetDir)runtimes/osx*/**/*;$(TargetDir)runtimes/android*/**/*;$(TargetDir)runtimes/ios*/**/*" />
+    </ItemGroup>
+    <Copy SourceFiles="@(RuntimeFile)" DestinationFiles="@(RuntimeFile->'$(PackageDirectory)runtimes/%(RecursiveDir)%(Filename)%(Extension)')" />
+    <Error Condition="!Exists('$(OnnxRuntimePackage)runtimes\win-x64\native\onnxruntime.dll') or !Exists('$(OnnxRuntimePackage)runtimes\win-arm64\native\onnxruntime.dll')"
+           Text="Windows ONNX Runtime natives are missing from the NuGet cache; restore the Microsoft.ML.OnnxRuntime package first." />
+    <Copy SourceFiles="$(OnnxRuntimePackage)runtimes\win-x64\native\onnxruntime.dll"
+          DestinationFolder="$(PackageDirectory)runtimes\win-x64\native" />
+    <Copy SourceFiles="$(OnnxRuntimePackage)runtimes\win-arm64\native\onnxruntime.dll"
+          DestinationFolder="$(PackageDirectory)runtimes\win-arm64\native" />
+  </Target>
+</Project>

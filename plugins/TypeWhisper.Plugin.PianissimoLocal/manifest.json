@@ -1,0 +1,15 @@
+{
+  "id": "no.olewol.typewhisper.pianissimo-local",
+  "locality": "local",
+  "name": "Pianissimo NO (Local)",
+  "version": "1.0.0",
+  "minHostVersion": "1.3.0",
+  "author": "Ole Wold (model: KlangAI)",
+  "description": "Offline Norwegian speech recognition with KlangAI Pianissimo-no (INT8 ONNX, CC BY 4.0). Download the model once, then transcribe Bokmål or Nynorsk on your CPU.",
+  "categories": ["transcription"],
+  "isLocal": true,
+  "requiresApiKey": false,
+  "iconSystemName": "mic",
+  "assemblyName": "TypeWhisper.Plugin.PianissimoLocal.dll",
+  "pluginClass": "TypeWhisper.Plugin.PianissimoLocal.PianissimoLocalPlugin"
+}
