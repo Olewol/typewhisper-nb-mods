@@ -131,15 +131,34 @@ Write-Step "Locating plugin sources"
 $scriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { $null }
 if ($scriptDir -and (Test-Path (Join-Path $scriptDir "plugins\TypeWhisper.Plugin.PianissimoLocal"))) {
     $sourceRoot = $scriptDir
+    if (Test-Path (Join-Path $sourceRoot ".git")) {
+        & git -C $sourceRoot pull --ff-only | Out-Null
+        if ($LASTEXITCODE -eq 0) { Write-Ok "sources updated (git pull)." }
+        else { Write-Host "    WARNING: git pull in $sourceRoot failed - using the local copy as-is." -ForegroundColor Yellow }
+    }
 }
 else {
     $sourceRoot = Join-Path $WorkRoot "repo"
+    $pulled = $false
     if (Test-Path (Join-Path $sourceRoot ".git")) {
         & git -C $sourceRoot pull --ff-only | Out-Null
+        $pulled = ($LASTEXITCODE -eq 0)
+        if (-not $pulled) {
+            Write-Host "    git pull failed - recloning the NB mods repo fresh..."
+            Remove-Item $sourceRoot -Recurse -Force
+        }
     }
-    else {
+    if (-not $pulled) {
         Invoke-Checked git @("clone", "--quiet", $RepoUrl, $sourceRoot) "clone of typewhisper-nb-mods"
     }
+    else { Write-Ok "sources updated (git pull)." }
+}
+# Guard against silently building stale sources (e.g. a failed pull):
+$pianissimoCsproj = Join-Path $sourceRoot "plugins\TypeWhisper.Plugin.PianissimoLocal\TypeWhisper.Plugin.PianissimoLocal.csproj"
+if (-not (Test-Path $pianissimoCsproj)) { throw "Pianissimo plugin sources not found under $sourceRoot." }
+$csprojText = [System.IO.File]::ReadAllText($pianissimoCsproj, [System.Text.Encoding]::UTF8)
+if ($csprojText -notmatch "missing from the build output") {
+    throw "Plugin sources under $sourceRoot look stale (staging fix missing). Delete that folder and run this script again."
 }
 Write-Ok "sources: $sourceRoot"
 
