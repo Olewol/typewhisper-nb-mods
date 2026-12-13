@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Headers;
@@ -6,24 +7,35 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using TypeWhisper.Plugin.PianissimoLocal;
 
 // Anarlog bridge: translates Anarlog's Deepgram-compatible Custom STT calls
-// (POST /v1/listen with audio bytes) into TypeWhisper Windows HTTP API calls
-// (POST /v1/transcribe), so Anarlog transcribes with the model already loaded
-// in TypeWhisper (Pianissimo NO or Qwen3/Rumble). Batch only: Rumble and
-// Pianissimo have no streaming mode, so Anarlog transcribes after recording.
+// (POST /v1/listen with audio bytes) into local transcription. Pianissimo NO runs
+// locally inside this process by default (embedded recognizer, independent of
+// TypeWhisper); Rumble/Qwen goes through the TypeWhisper Windows HTTP API
+// (POST /v1/transcribe) with the model loaded there. Batch only: neither model
+// streams, so Anarlog transcribes after recording.
 //
 // Configuration (environment variables):
 //   ANARLOG_BRIDGE_PORT          listen port (default 8731, loopback only)
-//   ANARLOG_BRIDGE_DEFAULT       default backend: pianissimo (default) or rumble
-//   ANARLOG_BRIDGE_ENGINE        override TypeWhisper engine id
-//   ANARLOG_BRIDGE_MODEL         override TypeWhisper model id
+//   ANARLOG_BRIDGE_DEFAULT       default model family: pianissimo (default) or rumble
+//   ANARLOG_BRIDGE_BACKEND       local | typewhisper (forces Pianissimo backend)
+//   ANARLOG_BRIDGE_PIANISSIMO_BACKEND  local (default) | typewhisper
+//   ANARLOG_BRIDGE_MODEL_DIR     local Pianissimo model folder (default under
+//                                %LOCALAPPDATA%\TypeWhisperNbMods\anarlog-bridge\models)
+//   ANARLOG_BRIDGE_ENGINE        override TypeWhisper engine id (implies TypeWhisper backend)
+//   ANARLOG_BRIDGE_MODEL         override TypeWhisper model id (implies TypeWhisper backend)
 //   TW_DISCOVERY_FILE            explicit path to TypeWhisper's api-discovery.json
 //   FFMPEG_PATH / FFPROBE_PATH   optional ffmpeg locations for stereo channel splitting
+//                                and format conversion (built-in WAV fallback otherwise)
 
 internal static class Program
 {
     private static readonly HttpClient TwHttp = new() { Timeout = Timeout.InfiniteTimeSpan };
+    private static readonly SemaphoreSlim LocalGate = new(1, 1);
+    private static readonly HttpClient DownloadHttp = new() { Timeout = TimeSpan.FromHours(2) };
+    private static PianissimoRecognizer? _localRecognizer;
+    private static bool _localDownloadLogged;
 
     sealed record Request(string Method, string Path, Dictionary<string, string> Query, Dictionary<string, string> Headers, byte[] Body);
     sealed record BridgeResponse(int Status, byte[] Body);
@@ -186,13 +198,14 @@ internal static class Program
     {
         var started = DateTime.UtcNow;
         var modelParam = request.Query.GetValueOrDefault("model", "");
-        var (engine, model) = SelectEngineModel(modelParam);
+        var (useLocal, engine, model) = SelectBackend(modelParam);
         var languages = CollectLanguages(request.Query);
         var hint = ChooseLanguageHint(engine, languages);
         var multichannel = request.Query.GetValueOrDefault("multichannel", "") is "true";
         var contentType = request.Headers.GetValueOrDefault("Content-Type", "audio/wav");
 
-        Log($"transcribe: modelParam='{modelParam}' -> engine={engine} model={model} hint={hint ?? "auto"} "
+        Log($"transcribe: modelParam='{modelParam}' -> backend={(useLocal ? "local-pianissimo" : "typewhisper")} "
+            + $"engine={engine} model={model} hint={hint ?? "auto"} "
             + $"multichannel={multichannel} bytes={request.Body.Length}");
 
         try
@@ -203,15 +216,18 @@ internal static class Program
             {
                 foreach (var (bytes, fileName) in split)
                 {
-                    channels.Add(await TranscribeViaTypeWhisperAsync(bytes, fileName, engine, model, hint));
+                    channels.Add(useLocal
+                        ? await TranscribeLocalPianissimoAsync(bytes, hint)
+                        : await TranscribeViaTypeWhisperAsync(bytes, fileName, engine, model, hint));
                 }
 
                 Log($"stereo split used ({split.Count} channels)");
             }
             else
             {
-                channels.Add(await TranscribeViaTypeWhisperAsync(
-                    request.Body, FileNameFor(contentType), engine, model, hint));
+                channels.Add(useLocal
+                    ? await TranscribeLocalPianissimoAsync(request.Body, hint)
+                    : await TranscribeViaTypeWhisperAsync(request.Body, FileNameFor(contentType), engine, model, hint));
             }
 
             var channelsJson = new JsonArray();
@@ -258,30 +274,39 @@ internal static class Program
         }
     }
 
-    static (string Engine, string Model) SelectEngineModel(string modelParam)
+    // Backend selection:
+    // - Pianissimo runs locally inside this bridge by default (embedded recognizer,
+    //   independent of TypeWhisper, so dictation and meeting transcription do not queue
+    //   behind each other). ANARLOG_BRIDGE_PIANISSIMO_BACKEND=typewhisper switches it back.
+    // - Rumble/Qwen has no local backend yet and goes through the TypeWhisper API.
+    // - ANARLOG_BRIDGE_BACKEND=local|typewhisper forces the backend for Pianissimo;
+    //   ANARLOG_BRIDGE_ENGINE+ANARLOG_BRIDGE_MODEL force an explicit TypeWhisper target.
+    static (bool UseLocal, string Engine, string Model) SelectBackend(string modelParam)
     {
         var forcedEngine = Environment.GetEnvironmentVariable("ANARLOG_BRIDGE_ENGINE");
         var forcedModel = Environment.GetEnvironmentVariable("ANARLOG_BRIDGE_MODEL");
         if (!string.IsNullOrWhiteSpace(forcedEngine) && !string.IsNullOrWhiteSpace(forcedModel))
         {
-            return (forcedEngine, forcedModel);
+            return (false, forcedEngine, forcedModel);
         }
 
         var wanted = modelParam.ToLowerInvariant();
-        if (wanted.Contains("rumble") || wanted.Contains("qwen"))
+        var wantsRumble = wanted.Contains("rumble") || wanted.Contains("qwen")
+            || (wanted.Length == 0
+                && (Environment.GetEnvironmentVariable("ANARLOG_BRIDGE_DEFAULT") ?? "pianissimo")
+                    .Equals("rumble", StringComparison.OrdinalIgnoreCase));
+        if (wantsRumble)
         {
-            return ("qwen3-local", "rumble-2-flash-int8");
+            return (false, "qwen3-local", "rumble-2-flash-int8");
         }
 
-        if (wanted.Contains("pianissimo") || wanted.Length == 0)
-        {
-            var fallback = Environment.GetEnvironmentVariable("ANARLOG_BRIDGE_DEFAULT") ?? "pianissimo";
-            return fallback.Equals("rumble", StringComparison.OrdinalIgnoreCase)
-                ? ("qwen3-local", "rumble-2-flash-int8")
-                : ("pianissimo-local", "pianissimo-no-int8");
-        }
-
-        return ("pianissimo-local", "pianissimo-no-int8");
+        var pianissimoBackend = (
+            Environment.GetEnvironmentVariable("ANARLOG_BRIDGE_PIANISSIMO_BACKEND")
+            ?? Environment.GetEnvironmentVariable("ANARLOG_BRIDGE_BACKEND")
+            ?? "local").ToLowerInvariant();
+        return pianissimoBackend == "typewhisper"
+            ? (false, "pianissimo-local", "pianissimo-no-int8")
+            : (true, "pianissimo-local", "pianissimo-no-int8");
     }
 
     static List<string> CollectLanguages(Dictionary<string, string> query)
@@ -544,6 +569,194 @@ internal static class Program
         }
 
         return null;
+    }
+
+    // ---------------------------------------------------------------- Local Pianissimo backend
+
+
+    static string LocalModelDir()
+    {
+        var configured = Environment.GetEnvironmentVariable("ANARLOG_BRIDGE_MODEL_DIR");
+        if (!string.IsNullOrWhiteSpace(configured))
+        {
+            return configured;
+        }
+
+        return Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "TypeWhisperNbMods", "anarlog-bridge", "models", "pianissimo-no-int8");
+    }
+
+    static async Task<string> TranscribeLocalPianissimoAsync(byte[] audio, string? hint)
+    {
+        await LocalGate.WaitAsync();
+        try
+        {
+            await EnsureLocalRecognizerAsync();
+            var samples = await DecodeToMono16kAsync(audio);
+            var language = hint == "nn" ? "nn" : "nb";
+            var parts = new List<string>();
+            foreach (var (start, length) in PianissimoAudio.QuietCuts(samples))
+            {
+                var chunk = samples.AsSpan(start, length);
+                if (chunk.IndexOfAnyExcept(0f) < 0)
+                {
+                    continue;
+                }
+
+                var text = _localRecognizer!.Decode(chunk, language);
+                if (!string.IsNullOrWhiteSpace(text))
+                {
+                    parts.Add(text.Trim());
+                }
+            }
+
+            return string.Join(" ", parts);
+        }
+        finally
+        {
+            LocalGate.Release();
+        }
+    }
+
+    static async Task EnsureLocalRecognizerAsync()
+    {
+        if (_localRecognizer is not null)
+        {
+            return;
+        }
+
+        var directory = LocalModelDir();
+        var assets = new PianissimoAssets(DownloadHttp);
+        if (!assets.IsReady(directory))
+        {
+            if (!_localDownloadLogged)
+            {
+                Log("Pianissimo model not present locally - downloading INT8 set (~720 MB, once) from Hugging Face...");
+                _localDownloadLogged = true;
+            }
+
+            await assets.DownloadAsync(directory, null, CancellationToken.None);
+        }
+
+        _localRecognizer = new PianissimoRecognizer(directory);
+        Log($"local Pianissimo loaded from {directory}");
+    }
+
+    // Decodes any audio the bridge receives to mono 16 kHz float samples:
+    // ffmpeg when available (any format/rate), else a built-in WAV reader with
+    // downmix + linear resampling (PCM16/float32 only).
+    static async Task<float[]> DecodeToMono16kAsync(byte[] audio)
+    {
+        var ffmpeg = FindTool("FFMPEG_PATH", OperatingSystem.IsWindows() ? "ffmpeg.exe" : "ffmpeg");
+        if (ffmpeg is not null)
+        {
+            var dir = Path.Combine(Path.GetTempPath(), "anarlog-bridge-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(dir);
+            try
+            {
+                var input = Path.Combine(dir, "input.bin");
+                var output = Path.Combine(dir, "mono16k.wav");
+                await File.WriteAllBytesAsync(input, audio);
+                await RunToolAsync(ffmpeg, $"-y -v error -i \"{input}\" -vn -ar 16000 -ac 1 \"{output}\"");
+                return PianissimoAudio.DecodeWav(await File.ReadAllBytesAsync(output));
+            }
+            catch (Exception ex)
+            {
+                Log($"ffmpeg decode failed ({ex.Message}); falling back to the built-in WAV reader");
+            }
+            finally
+            {
+                try { Directory.Delete(dir, recursive: true); } catch { /* best effort */ }
+            }
+        }
+
+        return DecodeWavManual(audio);
+    }
+
+    static float[] DecodeWavManual(byte[] wav)
+    {
+        var data = wav.AsSpan();
+        if (data.Length < 12 || !data[..4].SequenceEqual("RIFF"u8) || !data.Slice(8, 4).SequenceEqual("WAVE"u8))
+        {
+            throw new InvalidOperationException(
+                "Cannot decode this audio locally: install ffmpeg (winget install Gyan.FFmpeg) "
+                + "or send 16 kHz WAV. The TypeWhisper backend handles any format.");
+        }
+
+        int? format = null;
+        var channels = 0;
+        var rate = 0;
+        int? bits = null;
+        ReadOnlySpan<byte> pcm = default;
+        var position = 12;
+        while (position + 8 <= data.Length)
+        {
+            var id = data.Slice(position, 4);
+            var size = BinaryPrimitives.ReadInt32LittleEndian(data.Slice(position + 4, 4));
+            if (size < 0 || size > data.Length - position - 8)
+            {
+                break;
+            }
+
+            var chunk = data.Slice(position + 8, size);
+            if (id.SequenceEqual("fmt "u8) && size >= 16)
+            {
+                format = BinaryPrimitives.ReadInt16LittleEndian(chunk);
+                channels = BinaryPrimitives.ReadInt16LittleEndian(chunk[2..]);
+                rate = BinaryPrimitives.ReadInt32LittleEndian(chunk[4..]);
+                bits = BinaryPrimitives.ReadInt16LittleEndian(chunk[14..]);
+            }
+            else if (id.SequenceEqual("data"u8))
+            {
+                pcm = chunk;
+            }
+
+            position = checked(position + 8 + size + (size % 2));
+        }
+
+        if (format is not (1 or 3) || bits is null || channels < 1 || rate <= 0 || pcm.IsEmpty)
+        {
+            throw new InvalidOperationException(
+                "Cannot decode this audio locally: install ffmpeg (winget install Gyan.FFmpeg) "
+                + "or send 16 kHz WAV. The TypeWhisper backend handles any format.");
+        }
+
+        var bytesPerSample = bits.Value / 8;
+        var frameBytes = bytesPerSample * channels;
+        var frames = pcm.Length / frameBytes;
+        var mono = new float[frames];
+        for (var i = 0; i < frames; i++)
+        {
+            var sum = 0f;
+            for (var ch = 0; ch < channels; ch++)
+            {
+                var offset = (i * channels + ch) * bytesPerSample;
+                sum += format == 1
+                    ? BinaryPrimitives.ReadInt16LittleEndian(pcm[offset..]) / 32768f
+                    : BinaryPrimitives.ReadSingleLittleEndian(pcm[offset..]);
+            }
+
+            mono[i] = sum / channels;
+        }
+
+        if (rate == 16000)
+        {
+            return mono;
+        }
+
+        var outLength = (int)((long)frames * 16000 / rate);
+        var resampled = new float[outLength];
+        for (var i = 0; i < outLength; i++)
+        {
+            var pos = i * (double)rate / 16000;
+            var lo = (int)pos;
+            var hi = Math.Min(lo + 1, frames - 1);
+            var frac = (float)(pos - lo);
+            resampled[i] = mono[lo] * (1 - frac) + mono[hi] * frac;
+        }
+
+        return resampled;
     }
 
     // ---------------------------------------------------------------- ffmpeg (optional stereo split)

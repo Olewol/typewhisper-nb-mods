@@ -7,10 +7,11 @@
   (Pianissimo NO or Qwen3 ASR incl. Rumble-2-Flash).
 
   Prerequisites (once):
-    - TypeWhisper running with the model downloaded/loaded and the HTTP API enabled:
-      Settings > Advanced > API server > Enable HTTP API (port 8978 default).
-      The bridge reads %LOCALAPPDATA%\TypeWhisper-WinUI\api-discovery.json itself,
-      including the optional API token - nothing to configure there.
+    - Pianissimo (default) runs locally inside the bridge - TypeWhisper is NOT needed
+      for it (first meeting downloads the ~720 MB model into the bridge folder).
+    - Only for the rumble-2-flash model: TypeWhisper running with the Qwen3/Rumble model
+      downloaded/loaded and the HTTP API enabled (Settings > Advanced > API server >
+      Enable HTTP API, port 8978 default; the bridge reads api-discovery.json itself).
     - Optional: ffmpeg on PATH (winget install Gyan.FFmpeg) to split stereo
       meeting audio (mic + other side) into two channels.
 
@@ -27,6 +28,7 @@
 #>
 param(
     [ValidateSet("pianissimo", "rumble")][string]$Model = "pianissimo",
+    [ValidateSet("auto", "local", "typewhisper")][string]$Backend = "auto",
     [int]$Port = 8731
 )
 $ErrorActionPreference = "Stop"
@@ -146,6 +148,7 @@ Write-Ok "built: $(Join-Path $OutDir 'AnarlogBridge.dll')"
 
 $env:ANARLOG_BRIDGE_PORT = "$Port"
 $env:ANARLOG_BRIDGE_DEFAULT = $Model
+if ($Backend -ne "auto") { $env:ANARLOG_BRIDGE_BACKEND = $Backend }
 
 Write-Host @"
 
@@ -153,7 +156,12 @@ In Anarlog (Settings > Transcription > Custom):
   Base URL:         http://localhost:$Port/v1
   API key:          (leave empty)
   Model being used: pianissimo-no   (or: rumble-2-flash)
-Default backend of this bridge run: $Model (the Anarlog model name decides at request time).
+Default model of this run: $Model; backend: $Backend
+  - pianissimo-no runs LOCALLY in this bridge (TypeWhisper not needed;
+    first use downloads the ~720 MB model once). Dictation in TypeWhisper
+    can run at the same time.
+  - rumble-2-flash goes through the TypeWhisper API (TypeWhisper must run
+    with the Qwen3/Rumble model loaded and the HTTP API enabled).
 
 Leave this window open while using Anarlog; Ctrl+C stops the bridge.
 Transcription runs after recording (no live text); there are no speaker labels.

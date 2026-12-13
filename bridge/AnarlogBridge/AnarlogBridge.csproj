@@ -7,4 +7,12 @@
     <AssemblyName>AnarlogBridge</AssemblyName>
     <RootNamespace>AnarlogBridge</RootNamespace>
   </PropertyGroup>
+  <ItemGroup>
+    <!-- Local Pianissimo backend: reuse the tested recognizer/audio/assets sources from
+         the TypeWhisper plugin (same assembly, internal types are visible). -->
+    <Compile Include="..\..\plugins\TypeWhisper.Plugin.PianissimoLocal\PianissimoRecognizer.cs" Link="PianissimoRecognizer.cs" />
+    <Compile Include="..\..\plugins\TypeWhisper.Plugin.PianissimoLocal\PianissimoAudio.cs" Link="PianissimoAudio.cs" />
+    <Compile Include="..\..\plugins\TypeWhisper.Plugin.PianissimoLocal\PianissimoAssets.cs" Link="PianissimoAssets.cs" />
+    <PackageReference Include="Microsoft.ML.OnnxRuntime" Version="1.32.0" />
+  </ItemGroup>
 </Project>

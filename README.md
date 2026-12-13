@@ -58,28 +58,51 @@ powershell -ExecutionPolicy Bypass -File .\Install-TypeWhisperNbMods.ps1
 
 ## Anarlog via TypeWhisper-broen
 
-Med broen kan **Anarlog** (Custom/Deepgram-endpoint) transkribere lokalt med samme modell
-som er lastet i TypeWhisper — Pianissimo eller Rumble/Qwen — helt uten sky:
+Med broen kan **Anarlog** (Custom/Deepgram-endpoint) transkribere lokalt — helt uten sky:
 
-1. I TypeWhisper: **Settings → Advanced → API server → Enable HTTP API** (port 8978 som standard),
-   og ha modellen lastet ned/lastet inn. (Valgfritt API-token er greit — broen leser
-   `api-discovery.json` selv, inkludert token.)
-2. Kjør broen fra repo-mappen:
+- **Pianissimo kjører lokalt inne i selve broen** (samme recognizer-kode som TypeWhisper-pluginen,
+  kjørt i bro-prosessen). TypeWhisper trenger ikke å kjøre for møter, og diktering i TypeWhisper
+  kan gå samtidig (TypeWhisper serialiserer per motor internt; republikk av samme motor i kø — møter
+  via broen unngår den køen). Første møte laster ned modellen (~720 MB) til
+  `%LOCALAPPDATA%\TypeWhisperNbMods\anarlog-bridge\models\`.
+- **Rumble/Qwen** går fortsatt via TypeWhisper-API-et (ingen lokal backend for den ennå):
+  krever TypeWhisper kjørende med modellen lastet inn og **Settings → Advanced → API server →
+  Enable HTTP API** på. Broen leser `api-discovery.json` selv (port + evt. token).
+
+Slik gjør du det:
+
+1. Kjør broen fra repo-mappen:
    ```powershell
    powershell -ExecutionPolicy Bypass -File .\Start-AnarlogBridge.ps1
    ```
-   (Standard backend er Pianissimo; `-Model rumble` bytter standard. Vinduet må stå åpent.)
-3. I Anarlog: **Settings → Transcription → Configure Providers → Custom**
+   (Standard: Pianissimo lokalt. `-Backend typewhisper` tvinger alt via TypeWhisper;
+   `-Model rumble` setter standardmodell til Rumble. Vinduet må stå åpent.)
+2. I Anarlog: **Settings → Transcription → Configure Providers → Custom**
    - Base URL: `http://localhost:8731/v1`
    - API-nøkkel: *(tom)*
-   - Model being used: `pianissimo-no` (Pianissimo) eller `rumble-2-flash` (Qwen/Rumble) —
-     modellnavnet styrer motoren per opptak, uten restart av broen.
-4. Test med et kort opptak (20–30 s norsk) og stopp. Teksten kommer **etter** opptaket
+   - Model being used: `pianissimo-no` (Pianissimo, lokalt) eller `rumble-2-flash` (via TypeWhisper) —
+     modellnavnet styrer backend per opptak, uten restart av broen.
+3. Test med et kort opptak (20–30 s norsk) og stopp. Teksten kommer **etter** opptaket
    (begge modellene er batch-modeller, ingen live-tekst og ingen taleretiketter).
    Stereo opptak (mikrofon + annen lyd) splittes i to kanaler hvis `ffmpeg` er på PATH
-   (`winget install Gyan.FFmpeg`); ellers transkriberes det som én blandet kanal.
-5. Feilsøking: 502 fra broen = TypeWhisper nås ikke (sjekk at den kjører, API er på, og
-   modellen er lastet). Bro-vinduet logger hvert kall med motor/modell/språk.
+   (`winget install Gyan.FFmpeg`); uten ffmpeg mikses stereo ned i broen (krever WAV).
+4. Feilsøking: 502 fra broen = backend nås ikke (for Rumble: sjekk at TypeWhisper kjører,
+   API er på, og modellen er lastet). Bro-vinduet logger hvert kall med backend/modell/språk.
+
+### Sammendrag/chat (Intelligence) lokalt og billig
+
+Anarlog har innebygd støtte for **Ollama** under *Settings → Intelligence* — ingen bro trengs:
+
+```powershell
+winget install Ollama.Ollama
+ollama pull qwen3:4b
+```
+
+Velg deretter Ollama + `qwen3:4b` som Intelligence-modell i Anarlog. En 4B-modell (Q4, ~2,5 GB)
+er rask nok til sammendrag/titler/chat på vanlig bærbar: et timetime-møte som sammendrag tar
+typisk 1–4 minutter på CPU (mindre med GPU), chat-svar noen sekunder. For svak kvalitet ved
+behov: `qwen3:8b` (~5 GB) eller `gemma3:4b` som alternativ. Alt går lokalt, ingen per-minutt-kostnad.
+(Anarlog Cloud/Auto er alternativet hvis du vil ha null oppsett og best kvalitet mot betaling.)
 
 ## Angre
 
