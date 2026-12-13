@@ -1,0 +1,23 @@
+{
+  "runtimeTarget": {
+    "name": ".NETCoreApp,Version=v11.0",
+    "signature": ""
+  },
+  "compilationOptions": {},
+  "targets": {
+    ".NETCoreApp,Version=v11.0": {
+      "AnarlogBridge/1.0.0": {
+        "runtime": {
+          "AnarlogBridge.dll": {}
+        }
+      }
+    }
+  },
+  "libraries": {
+    "AnarlogBridge/1.0.0": {
+      "type": "project",
+      "serviceable": false,
+      "sha512": ""
+    }
+  }
+}

@@ -56,6 +56,31 @@ cd typewhisper-nb-mods
 powershell -ExecutionPolicy Bypass -File .\Install-TypeWhisperNbMods.ps1
 ```
 
+## Anarlog via TypeWhisper-broen
+
+Med broen kan **Anarlog** (Custom/Deepgram-endpoint) transkribere lokalt med samme modell
+som er lastet i TypeWhisper — Pianissimo eller Rumble/Qwen — helt uten sky:
+
+1. I TypeWhisper: **Settings → Advanced → API server → Enable HTTP API** (port 8978 som standard),
+   og ha modellen lastet ned/lastet inn. (Valgfritt API-token er greit — broen leser
+   `api-discovery.json` selv, inkludert token.)
+2. Kjør broen fra repo-mappen:
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\Start-AnarlogBridge.ps1
+   ```
+   (Standard backend er Pianissimo; `-Model rumble` bytter standard. Vinduet må stå åpent.)
+3. I Anarlog: **Settings → Transcription → Configure Providers → Custom**
+   - Base URL: `http://localhost:8731/v1`
+   - API-nøkkel: *(tom)*
+   - Model being used: `pianissimo-no` (Pianissimo) eller `rumble-2-flash` (Qwen/Rumble) —
+     modellnavnet styrer motoren per opptak, uten restart av broen.
+4. Test med et kort opptak (20–30 s norsk) og stopp. Teksten kommer **etter** opptaket
+   (begge modellene er batch-modeller, ingen live-tekst og ingen taleretiketter).
+   Stereo opptak (mikrofon + annen lyd) splittes i to kanaler hvis `ffmpeg` er på PATH
+   (`winget install Gyan.FFmpeg`); ellers transkriberes det som én blandet kanal.
+5. Feilsøking: 502 fra broen = TypeWhisper nås ikke (sjekk at den kjører, API er på, og
+   modellen er lastet). Bro-vinduet logger hvert kall med motor/modell/språk.
+
 ## Angre
 
 Installer de originale versjonene fra **Settings → Discover plugins** i TypeWhisper.
