@@ -84,6 +84,10 @@ Slik gjør du det:
      modellnavnet styrer backend per opptak, uten restart av broen.
 3. Test med et kort opptak (20–30 s norsk) og stopp. Teksten kommer **etter** opptaket
    (begge modellene er batch-modeller, ingen live-tekst og ingen taleretiketter).
+   Broen aksepterer Anarlogs live-WebSocket-forsøk og holder den åpen uten å sende
+   live-resultater, så etter-opptak-transkriberingen går som normalt; dersom din
+   Anarlog-versjon likevel venter på live-resultater, høyreklikk på Transcript →
+   *Re-transcribe* etter stopping (det bruker samme batch-endepunkt).
    Stereo opptak (mikrofon + annen lyd) splittes i to kanaler hvis `ffmpeg` er på PATH
    (`winget install Gyan.FFmpeg`); uten ffmpeg mikses stereo ned i broen (krever WAV).
 4. Feilsøking: 502 fra broen = backend nås ikke (for Rumble: sjekk at TypeWhisper kjører,

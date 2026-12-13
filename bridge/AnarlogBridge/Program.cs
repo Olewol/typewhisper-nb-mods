@@ -72,9 +72,11 @@ internal static class Program
                 if (request.Headers.TryGetValue("Upgrade", out var upgrade)
                     && upgrade.Contains("websocket", StringComparison.OrdinalIgnoreCase))
                 {
-                    await WriteResponseAsync(stream, 426, "Upgrade Required",
-                        "text/plain", "Live streaming is not supported by this bridge; transcription runs after recording."u8.ToArray());
-                    Log("refused websocket upgrade (batch only)");
+                    // Batch-only bridge: accept the upgrade and hold the connection open
+                    // (draining audio frames) instead of refusing it with 426, so Anarlog's
+                    // live attempt does not hard-fail the meeting. No live results are sent;
+                    // the transcript is produced by the after-recording batch POST.
+                    await HoldWebSocketAsync(stream, request);
                     return;
                 }
 
@@ -873,6 +875,143 @@ internal static class Program
         }
 
         return stdout;
+    }
+
+    // ---------------------------------------------------------------- WebSocket hold-open (batch-only live attempt)
+
+    static async Task HoldWebSocketAsync(NetworkStream stream, Request request)
+    {
+        var key = request.Headers.GetValueOrDefault("Sec-WebSocket-Key", "");
+        var accept = Convert.ToBase64String(SHA1.HashData(
+            Encoding.ASCII.GetBytes(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")));
+        var head = Encoding.ASCII.GetBytes(
+            $"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n");
+        await stream.WriteAsync(head);
+        await stream.FlushAsync();
+        Log("websocket connected (live hold-open; no live results sent, transcript comes from the after-recording batch call)");
+
+        long frames = 0;
+        long payloadBytes = 0;
+        var header = new byte[2];
+        try
+        {
+            while (true)
+            {
+                if (!await ReadExactAsync(stream, header))
+                {
+                    break;
+                }
+
+                var opcode = header[0] & 0x0F;
+                var masked = (header[1] & 0x80) != 0;
+                long length = header[1] & 0x7F;
+                if (length == 126)
+                {
+                    var ext = new byte[2];
+                    if (!await ReadExactAsync(stream, ext))
+                    {
+                        break;
+                    }
+
+                    length = (ext[0] << 8) | ext[1];
+                }
+                else if (length == 127)
+                {
+                    var ext = new byte[8];
+                    if (!await ReadExactAsync(stream, ext))
+                    {
+                        break;
+                    }
+
+                    length = BinaryPrimitives.ReadInt64BigEndian(ext);
+                }
+
+                var mask = Array.Empty<byte>();
+                if (masked)
+                {
+                    mask = new byte[4];
+                    if (!await ReadExactAsync(stream, mask))
+                    {
+                        break;
+                    }
+                }
+
+                var pingPayload = opcode == 0x9 ? new byte[length] : null;
+                var buffer = new byte[64 * 1024];
+                long remaining = length;
+                long consumed = 0;
+                while (remaining > 0)
+                {
+                    var chunk = (int)Math.Min(buffer.Length, remaining);
+                    if (!await ReadExactAsync(stream, buffer.AsMemory(0, chunk)))
+                    {
+                        remaining = 0;
+                        break;
+                    }
+
+                    if (pingPayload is not null)
+                    {
+                        for (var i = 0; i < chunk; i++)
+                        {
+                            pingPayload[consumed + i] = masked
+                                ? (byte)(buffer[i] ^ mask[(consumed + i) % 4])
+                                : buffer[i];
+                        }
+                    }
+
+                    consumed += chunk;
+                    remaining -= chunk;
+                }
+
+                frames++;
+                payloadBytes += length;
+                if (opcode == 0x8)
+                {
+                    await SendFrameAsync(stream, 0x8, []);
+                    break;
+                }
+
+                if (opcode == 0x9 && pingPayload is not null)
+                {
+                    await SendFrameAsync(stream, 0xA, pingPayload);
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or OperationCanceledException)
+        {
+            // Client went away mid-meeting; the batch call carries the transcript.
+        }
+
+        Log($"websocket closed (frames={frames}, payloadBytes={payloadBytes})");
+    }
+
+    static async Task<bool> ReadExactAsync(NetworkStream stream, Memory<byte> buffer)
+    {
+        var offset = 0;
+        while (offset < buffer.Length)
+        {
+            var read = await stream.ReadAsync(buffer[offset..]);
+            if (read == 0)
+            {
+                return false;
+            }
+
+            offset += read;
+        }
+
+        return true;
+    }
+
+    static async Task SendFrameAsync(NetworkStream stream, byte opcode, byte[] payload)
+    {
+        var head = payload.Length < 126
+            ? new byte[] { (byte)(0x80 | opcode), (byte)payload.Length }
+            : payload.Length <= 65535
+                ? new byte[] { (byte)(0x80 | opcode), 126, (byte)(payload.Length >> 8), (byte)payload.Length }
+                : throw new InvalidOperationException("Frame too large.");
+        await stream.WriteAsync(head);
+        await stream.WriteAsync(payload);
+        await stream.FlushAsync();
     }
 
     // ---------------------------------------------------------------- HTTP plumbing
