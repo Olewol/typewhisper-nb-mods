@@ -32,13 +32,17 @@ Skriptet:
 3. Kloner TypeWhisper-kilden (tynn klone, pinnet commit) til
    `%LOCALAPPDATA%\TypeWhisperNbMods\work`.
 4. Legger inn Pianissimo-pluginen og patchen Qwen-pluginen (én linje + versjonsbump).
-5. Bygger begge pluginene og pakker to zip-filer i `%LOCALAPPDATA%\TypeWhisperNbMods\out`,
-   med `minHostVersion` tilpasset din TypeWhisper-versjon.
+5. Bygger begge pluginene, tilpasser `minHostVersion` til din TypeWhisper-versjon og
+   **installerer dem direkte i profilens plugin-indeks**
+   (`%LOCALAPPDATA%\TypeWhisper-WinUI\PluginPackages\installed.json` + `packages\<token>\`) —
+   Windows-versjonen har ingen «Install from file» i UI-en. Tidligere indeks og pakker
+   sikkerhetskopieres til `%LOCALAPPDATA%\TypeWhisperNbMods\backup-<tidspunkt>` først.
+   (Zip-kopier av begge pakkene legges også i `…\TypeWhisperNbMods\out` som fallback.)
 
-Deretter, i TypeWhisper:
-1. **Settings → Plugins → Install from file…** — installer begge zip-filene.
-   (Qwen-oppdateringen ferdigstilles ved restart av TypeWhisper.)
-2. Aktiver **Pianissimo NO (Local)**, last ned modellen (~720 MB), velg den som provider.
+Deretter:
+1. Start TypeWhisper og sjekk **Settings → Plugins**: «Qwen3 ASR (Local)» 1.2.4 og
+   «Pianissimo NO (Local)» 1.0.0 skal ligge der. Slå på Pianissimo hvis bryteren står av.
+2. **Pianissimo NO (Local)**: last ned modellen (~720 MB), velg den som provider.
    Dikteringsspråk: `nb` eller `nn`.
 3. **Qwen3 ASR (Local)**: velg «Rumble-2-Flash INT8» — språkvelgeren tilbyr nå `nb`.
 

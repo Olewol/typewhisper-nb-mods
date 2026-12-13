@@ -1,13 +1,16 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-  Builds two TypeWhisper (Windows) plugins and packages them for "Install from file":
+  Builds two TypeWhisper (Windows) plugins and installs them directly into the TypeWhisper
+  profile's plugin index (installed.json + packages\<token>), with a backup of the previous
+  state. The Windows builds have no "Install from file" UI, so the script does the install
+  itself while TypeWhisper is closed; zip copies are kept in the out folder as fallback.
     1. Qwen3 ASR (Local) 1.2.4 - upstream plugin + Norwegian ("nb") in the language picker.
     2. Pianissimo NO (Local) 1.0.0 - KlangAI Pianissimo-no INT8 (ONNX Runtime, CC BY 4.0 model),
        Bokmål and Nynorsk, CPU only.
 
-  Everything happens in %LOCALAPPDATA%\TypeWhisperNbMods. Nothing is changed in TypeWhisper
-  itself until you install the two zip files in Settings > Plugins > Install from file.
+  Everything happens in %LOCALAPPDATA%\TypeWhisperNbMods except the plugin index update in
+  the TypeWhisper profile (previous index + packages are backed up first).
 
   One-liner (PowerShell):
     powershell -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/Olewol/typewhisper-nb-mods/main/Install-TypeWhisperNbMods.ps1 | iex"
@@ -203,12 +206,13 @@ Invoke-Checked $dotnet @("build", (Join-Path $qwenDir "portable.proj"), "-c", "R
 Invoke-Checked $dotnet @("build", (Join-Path $pianissimoDest "portable.proj"), "-c", "Release") "Pianissimo build"
 Write-Ok "both plugins built."
 
-# ---------------------------------------------------------------- 9. Host-version minimum + zip
-Write-Step "Packaging install zips"
+# ---------------------------------------------------------------- 9. Host-version minimum, zips, direct install
+Write-Step "Packaging and installing plugins"
 $packages = @(
     @{ Id = "com.typewhisper.qwen3-local"; Zip = "TypeWhisper.Plugin.Qwen3Local-1.2.4-nb.zip" },
     @{ Id = "no.olewol.typewhisper.pianissimo-local"; Zip = "TypeWhisper.Plugin.PianissimoLocal-1.0.0.zip" }
 )
+$resolved = @()
 foreach ($pkg in $packages) {
     $staged = Get-ChildItem (Join-Path $TwWinDir "plugins") -Recurse -Directory -Filter $pkg.Id -ErrorAction SilentlyContinue |
         Where-Object { $_.FullName -like "*portable-host*" } | Select-Object -First 1
@@ -220,25 +224,115 @@ foreach ($pkg in $packages) {
         [System.IO.File]::WriteAllText($manifestPath, $manifest, (New-Object System.Text.UTF8Encoding($false)))
         Write-Ok "$($pkg.Id): minHostVersion lowered to $hostVersion"
     }
+    $manifestObj = $manifest | ConvertFrom-Json
+    $resolved += @{ Id = $pkg.Id; Version = $manifestObj.version; Staged = $staged.FullName }
     $zipPath = Join-Path $OutDir $pkg.Zip
     if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
     Compress-Archive -Path (Join-Path $staged.FullName "*") -DestinationPath $zipPath -CompressionLevel Optimal
-    Write-Ok "$($pkg.Zip) ($([math]::Round((Get-Item $zipPath).Length / 1MB, 1)) MB)"
+    Write-Ok "$($pkg.Zip) ($([math]::Round((Get-Item $zipPath).Length / 1MB, 1)) MB) - kept as fallback artifact"
 }
 
-Write-Host "`nDone. Two zips are ready in:" -ForegroundColor Green
-Write-Host "  $OutDir"
+# Install directly into the TypeWhisper profile's plugin index
+# (%LOCALAPPDATA%\TypeWhisper-WinUI\PluginPackages\installed.json + packages\<token>\).
+# This mirrors exactly what the host's own installer writes; TypeWhisper is stopped (step 2),
+# so nothing can overwrite the index while we edit it.
+Write-Step "Installing into the TypeWhisper profile"
+$pluginRoot = $null
+if ($env:TW_PLUGINPACKAGES_ROOT -and (Test-Path $env:TW_PLUGINPACKAGES_ROOT)) {
+    $pluginRoot = $env:TW_PLUGINPACKAGES_ROOT
+}
+else {
+    $profileDirs = Get-ChildItem $env:LOCALAPPDATA -Directory -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -like "TypeWhisper*" }
+    foreach ($dir in $profileDirs) {
+        $candidate = Join-Path $dir.FullName "PluginPackages"
+        if (Test-Path (Join-Path $candidate "installed.json")) { $pluginRoot = $candidate; break }
+    }
+    if (-not $pluginRoot) {
+        foreach ($dir in $profileDirs) {
+            $candidate = Join-Path $dir.FullName "PluginPackages"
+            if (Test-Path $candidate) { $pluginRoot = $candidate; break }
+        }
+    }
+    if (-not $pluginRoot) { $pluginRoot = Join-Path $env:LOCALAPPDATA "TypeWhisper-WinUI\PluginPackages" }
+}
+Write-Ok "plugin profile: $pluginRoot"
+New-Item -ItemType Directory -Force -Path (Join-Path $pluginRoot "packages") | Out-Null
+
+$indexPath = Join-Path $pluginRoot "installed.json"
+if (Test-Path $indexPath) {
+    $index = Get-Content $indexPath -Raw | ConvertFrom-Json
+}
+else {
+    $index = [PSCustomObject]@{}
+}
+
+function Get-IndexEntry([object]$Idx, [string]$Id) {
+    $prop = $Idx.PSObject.Properties[$Id]
+    if ($prop) { return $prop.Value }
+    return $null
+}
+
+# Backup current index + the two current package folders (rollback material)
+$backupDir = Join-Path $WorkRoot ("backup-" + (Get-Date -Format "yyyyMMdd-HHmmss"))
+New-Item -ItemType Directory -Force -Path $backupDir | Out-Null
+if (Test-Path $indexPath) { Copy-Item $indexPath (Join-Path $backupDir "installed.json") }
+foreach ($pkg in $resolved) {
+    $existing = Get-IndexEntry $index $pkg.Id
+    if ($existing -and $existing.directory) {
+        $oldDir = Join-Path $pluginRoot ("packages\" + $existing.directory)
+        if (Test-Path $oldDir) {
+            Copy-Item $oldDir (Join-Path $backupDir $pkg.Id) -Recurse
+            Write-Ok "backed up current $($pkg.Id) package to $backupDir"
+        }
+    }
+}
+
+foreach ($pkg in $resolved) {
+    $token = [guid]::NewGuid().ToString("N")
+    $target = Join-Path $pluginRoot ("packages\" + $token)
+    Copy-Item $pkg.Staged $target -Recurse
+    $installedManifest = Get-Content (Join-Path $target "manifest.json") -Raw | ConvertFrom-Json
+    if ($installedManifest.id -ne $pkg.Id -or $installedManifest.version -ne $pkg.Version) {
+        throw "Installed manifest mismatch for $($pkg.Id) (id=$($installedManifest.id), version=$($installedManifest.version), expected $($pkg.Version)). Backup is in $backupDir."
+    }
+    $entry = Get-IndexEntry $index $pkg.Id
+    if ($entry) {
+        $entry.directory = $token
+        $entry.version = $pkg.Version
+        foreach ($pendingProp in @("pendingDirectory", "pendingVersion", "updateWarning")) {
+            if ($entry.PSObject.Properties.Name -contains $pendingProp) {
+                $entry.PSObject.Properties.Remove($pendingProp)
+            }
+        }
+    }
+    else {
+        $entry = [PSCustomObject]@{ directory = $token; version = $pkg.Version }
+        $index | Add-Member -NotePropertyName $pkg.Id -NotePropertyValue $entry
+    }
+    Write-Ok "installed $($pkg.Id) $($pkg.Version)"
+}
+
+$tmpIndex = Join-Path $pluginRoot "installed.json.tmp-nbmods"
+[System.IO.File]::WriteAllText($tmpIndex, ($index | ConvertTo-Json -Depth 6), (New-Object System.Text.UTF8Encoding($false)))
+Move-Item $tmpIndex $indexPath -Force
+Write-Ok "plugin index updated (backup of the previous state: $backupDir)"
+
+Write-Host "`nDone. Both plugins are installed into your TypeWhisper profile." -ForegroundColor Green
 Write-Host @"
 
-Next steps in TypeWhisper:
-  1. Settings > Plugins > Install from file...  -> install BOTH zips (any order).
-     (The Qwen update needs a TypeWhisper restart to finish.)
-  2. Enable "Qwen3 ASR (Local)" and "Pianissimo NO (Local)".
-  3. Pianissimo: Download model (~720 MB, once), then select it as provider.
+Next steps:
+  1. Start TypeWhisper. In Settings > Plugins both plugins should now be listed:
+       - "Qwen3 ASR (Local)" version 1.2.4
+       - "Pianissimo NO (Local)" version 1.0.0
+     Enable Pianissimo if its toggle is off.
+  2. Pianissimo: Download model (~720 MB, once), then select it as provider.
      Dictation language: Norwegian Bokmål (nb) or Nynorsk (nn).
-  4. Qwen3 ASR (Local): select "Rumble-2-Flash INT8"; dictation language now offers nb
+  3. Qwen3 ASR (Local): select "Rumble-2-Flash INT8"; dictation language now offers nb
      (Norwegian). Use Automatic for the Qwen base models.
 
-Rollback: reinstall the stock plugin versions from Settings > Discover plugins.
+Rollback: reinstall the stock plugin versions from Settings > Discover plugins,
+or restore $backupDir (installed.json + package folders) while TypeWhisper is closed.
+Fallback zips are in $OutDir.
 "@
 Start-Process explorer.exe $OutDir
