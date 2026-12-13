@@ -29,7 +29,8 @@
 param(
     [ValidateSet("pianissimo", "rumble")][string]$Model = "pianissimo",
     [ValidateSet("auto", "local", "typewhisper")][string]$Backend = "auto",
-    [int]$Port = 8731
+    [int]$Port = 8731,
+    [ValidateRange(5, 120)][int]$LiveInterval = 20
 )
 $ErrorActionPreference = "Stop"
 
@@ -148,6 +149,7 @@ Write-Ok "built: $(Join-Path $OutDir 'AnarlogBridge.dll')"
 
 $env:ANARLOG_BRIDGE_PORT = "$Port"
 $env:ANARLOG_BRIDGE_DEFAULT = $Model
+$env:ANARLOG_BRIDGE_LIVE_INTERVAL = "$LiveInterval"
 if ($Backend -ne "auto") { $env:ANARLOG_BRIDGE_BACKEND = $Backend }
 
 Write-Host @"
@@ -164,7 +166,10 @@ Default model of this run: $Model; backend: $Backend
     with the Qwen3/Rumble model loaded and the HTTP API enabled).
 
 Leave this window open while using Anarlog; Ctrl+C stops the bridge.
-Transcription runs after recording (no live text); there are no speaker labels.
+Live meetings are pseudo-live: text appears in blocks every ~$LiveInterval seconds
+during the meeting (batch-quality segments, word timings approximate). If your
+Anarlog build instead waits for the after-recording batch call, that works too.
+No speaker labels (stereo still arrives as two channels when ffmpeg is present).
 "@ -ForegroundColor Green
 
 & $dotnet (Join-Path $OutDir "AnarlogBridge.dll")

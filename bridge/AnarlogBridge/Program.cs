@@ -13,8 +13,11 @@ using TypeWhisper.Plugin.PianissimoLocal;
 // (POST /v1/listen with audio bytes) into local transcription. Pianissimo NO runs
 // locally inside this process by default (embedded recognizer, independent of
 // TypeWhisper); Rumble/Qwen goes through the TypeWhisper Windows HTTP API
-// (POST /v1/transcribe) with the model loaded there. Batch only: neither model
-// streams, so Anarlog transcribes after recording.
+// (POST /v1/transcribe) with the model loaded there. Neither model streams
+// natively, so live meetings use pseudo-live chunking: WebSocket audio is
+// transcribed in intervals (ANARLOG_BRIDGE_LIVE_INTERVAL, default 20s, or at
+// quiet points) and sent back as final Results during the meeting.
+// After-recording batch transcription works as before.
 //
 // Configuration (environment variables):
 //   ANARLOG_BRIDGE_PORT          listen port (default 8731, loopback only)
@@ -40,6 +43,20 @@ internal static class Program
     sealed record Request(string Method, string Path, Dictionary<string, string> Query, Dictionary<string, string> Headers, byte[] Body);
     sealed record BridgeResponse(int Status, byte[] Body);
     sealed record TypeWhisperInfo(string BaseUrl, string? Token);
+
+    sealed class LiveSession
+    {
+        public required List<short>[] Buffers;
+        public required int Channels;
+        public required int SampleRate;
+        public double SegmentStartSec;
+        public required bool UseLocal;
+        public required string Engine;
+        public required string Model;
+        public string? Hint;
+        public required string RequestId;
+        public required string ModelUuid;
+    }
 
     private static async Task Main()
     {
@@ -72,11 +89,9 @@ internal static class Program
                 if (request.Headers.TryGetValue("Upgrade", out var upgrade)
                     && upgrade.Contains("websocket", StringComparison.OrdinalIgnoreCase))
                 {
-                    // Batch-only bridge: accept the upgrade and hold the connection open
-                    // (draining audio frames) instead of refusing it with 426, so Anarlog's
-                    // live attempt does not hard-fail the meeting. No live results are sent;
-                    // the transcript is produced by the after-recording batch POST.
-                    await HoldWebSocketAsync(stream, request);
+                    // Pseudo-live: accept the upgrade; audio is transcribed in intervals
+                    // and finals are streamed back as Results messages during the meeting.
+                    await HandleLiveWebSocketAsync(stream, request);
                     return;
                 }
 
@@ -589,13 +604,15 @@ internal static class Program
             "TypeWhisperNbMods", "anarlog-bridge", "models", "pianissimo-no-int8");
     }
 
-    static async Task<string> TranscribeLocalPianissimoAsync(byte[] audio, string? hint)
+    static async Task<string> TranscribeLocalPianissimoAsync(byte[] audio, string? hint) =>
+        await TranscribeLocalPianissimoSamplesAsync(await DecodeToMono16kAsync(audio), hint);
+
+    static async Task<string> TranscribeLocalPianissimoSamplesAsync(float[] samples, string? hint)
     {
         await LocalGate.WaitAsync();
         try
         {
             await EnsureLocalRecognizerAsync();
-            var samples = await DecodeToMono16kAsync(audio);
             var language = hint == "nn" ? "nn" : "nb";
             var parts = new List<string>();
             foreach (var (start, length) in PianissimoAudio.QuietCuts(samples))
@@ -879,7 +896,11 @@ internal static class Program
 
     // ---------------------------------------------------------------- WebSocket hold-open (batch-only live attempt)
 
-    static async Task HoldWebSocketAsync(NetworkStream stream, Request request)
+    // ---------------------------------------------------------------- WebSocket pseudo-live
+
+
+
+    static async Task HandleLiveWebSocketAsync(NetworkStream stream, Request request)
     {
         var key = request.Headers.GetValueOrDefault("Sec-WebSocket-Key", "");
         var accept = Convert.ToBase64String(SHA1.HashData(
@@ -888,101 +909,399 @@ internal static class Program
             $"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n");
         await stream.WriteAsync(head);
         await stream.FlushAsync();
-        Log("websocket connected (live hold-open; no live results sent, transcript comes from the after-recording batch call)");
 
-        long frames = 0;
-        long payloadBytes = 0;
-        var header = new byte[2];
+        var channels = int.TryParse(request.Query.GetValueOrDefault("channels", "1"), out var ch) && ch >= 1 ? Math.Min(ch, 2) : 1;
+        var sampleRate = int.TryParse(request.Query.GetValueOrDefault("sample_rate", "16000"), out var sr) && sr > 0 ? sr : 16000;
+        var modelParam = request.Query.GetValueOrDefault("model", "");
+        var (useLocal, engine, model) = SelectBackend(modelParam);
+        var hint = ChooseLanguageHint(engine, CollectLanguages(request.Query));
+        var interval = int.TryParse(Environment.GetEnvironmentVariable("ANARLOG_BRIDGE_LIVE_INTERVAL"), out var iv)
+            ? Math.Clamp(iv, 5, 120)
+            : 20;
+        var session = new LiveSession
+        {
+            Buffers = Enumerable.Range(0, channels).Select(_ => new List<short>()).ToArray(),
+            Channels = channels,
+            SampleRate = sampleRate,
+            UseLocal = useLocal,
+            Engine = engine,
+            Model = model,
+            Hint = hint,
+            RequestId = Guid.NewGuid().ToString(),
+            ModelUuid = Guid.NewGuid().ToString(),
+        };
+
+        var metadata = new JsonObject
+        {
+            ["type"] = "Metadata",
+            ["request_id"] = session.RequestId,
+            ["created"] = DateTime.UtcNow.ToString("o"),
+            ["duration"] = 0,
+            ["channels"] = channels,
+        };
+        await SendFrameAsync(stream, 0x1, JsonSerializer.SerializeToUtf8Bytes(metadata));
+        Log($"websocket live connected backend={(useLocal ? "local-pianissimo" : "typewhisper")} "
+            + $"engine={engine} model={model} hint={hint ?? "auto"} channels={channels} rate={sampleRate} interval={interval}s");
+
         try
         {
             while (true)
             {
-                if (!await ReadExactAsync(stream, header))
+                var frame = await ReadFrameAsync(stream);
+                if (frame is null)
                 {
+                    await FlushLiveSegmentAsync(stream, session);
                     break;
                 }
 
-                var opcode = header[0] & 0x0F;
-                var masked = (header[1] & 0x80) != 0;
-                long length = header[1] & 0x7F;
-                if (length == 126)
-                {
-                    var ext = new byte[2];
-                    if (!await ReadExactAsync(stream, ext))
-                    {
-                        break;
-                    }
-
-                    length = (ext[0] << 8) | ext[1];
-                }
-                else if (length == 127)
-                {
-                    var ext = new byte[8];
-                    if (!await ReadExactAsync(stream, ext))
-                    {
-                        break;
-                    }
-
-                    length = BinaryPrimitives.ReadInt64BigEndian(ext);
-                }
-
-                var mask = Array.Empty<byte>();
-                if (masked)
-                {
-                    mask = new byte[4];
-                    if (!await ReadExactAsync(stream, mask))
-                    {
-                        break;
-                    }
-                }
-
-                var pingPayload = opcode == 0x9 ? new byte[length] : null;
-                var buffer = new byte[64 * 1024];
-                long remaining = length;
-                long consumed = 0;
-                while (remaining > 0)
-                {
-                    var chunk = (int)Math.Min(buffer.Length, remaining);
-                    if (!await ReadExactAsync(stream, buffer.AsMemory(0, chunk)))
-                    {
-                        remaining = 0;
-                        break;
-                    }
-
-                    if (pingPayload is not null)
-                    {
-                        for (var i = 0; i < chunk; i++)
-                        {
-                            pingPayload[consumed + i] = masked
-                                ? (byte)(buffer[i] ^ mask[(consumed + i) % 4])
-                                : buffer[i];
-                        }
-                    }
-
-                    consumed += chunk;
-                    remaining -= chunk;
-                }
-
-                frames++;
-                payloadBytes += length;
+                var (opcode, payload) = frame.Value;
                 if (opcode == 0x8)
                 {
+                    await FlushLiveSegmentAsync(stream, session, speechFinal: true);
                     await SendFrameAsync(stream, 0x8, []);
                     break;
                 }
 
-                if (opcode == 0x9 && pingPayload is not null)
+                if (opcode == 0x9)
                 {
-                    await SendFrameAsync(stream, 0xA, pingPayload);
+                    await SendFrameAsync(stream, 0xA, payload);
+                    continue;
+                }
+
+                if (opcode == 0x1)
+                {
+                    var control = ParseControlType(payload);
+                    if (control == "Finalize")
+                    {
+                        await FlushLiveSegmentAsync(stream, session, fromFinalize: true, speechFinal: true);
+                    }
+                    else if (control == "CloseStream")
+                    {
+                        await FlushLiveSegmentAsync(stream, session, fromFinalize: true, speechFinal: true);
+                        await SendFrameAsync(stream, 0x8, []);
+                        break;
+                    }
+
+                    continue;
+                }
+
+                if (opcode == 0x2)
+                {
+                    AppendPcm(session, payload);
+                    if (ShouldFlushLive(session, interval))
+                    {
+                        await FlushLiveSegmentAsync(stream, session);
+                    }
                 }
             }
         }
         catch (Exception ex) when (ex is IOException or OperationCanceledException)
         {
-            // Client went away mid-meeting; the batch call carries the transcript.
+            Log($"websocket live ended: {ex.Message}");
         }
 
-        Log($"websocket closed (frames={frames}, payloadBytes={payloadBytes})");
+        Log($"websocket live closed (segmentStart={session.SegmentStartSec:0.0}s)");
+    }
+
+    static string? ParseControlType(byte[] payload)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(payload);
+            return doc.RootElement.TryGetProperty("type", out var type) && type.ValueKind == JsonValueKind.String
+                ? type.GetString()
+                : null;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    static void AppendPcm(LiveSession session, byte[] payload)
+    {
+        var shorts = payload.Length / 2;
+        for (var i = 0; i < shorts; i++)
+        {
+            var value = BinaryPrimitives.ReadInt16LittleEndian(payload.AsSpan(i * 2));
+            for (var ch = 0; ch < session.Channels; ch++)
+            {
+                var channelIndex = i % session.Channels;
+                if (channelIndex == ch)
+                {
+                    session.Buffers[ch].Add(value);
+                }
+            }
+        }
+    }
+
+    static bool ShouldFlushLive(LiveSession session, int intervalSeconds)
+    {
+        var buffered = session.Buffers[0].Count;
+        var seconds = buffered / (double)session.SampleRate;
+        if (seconds >= intervalSeconds)
+        {
+            return true;
+        }
+
+        if (seconds < 8)
+        {
+            return false;
+        }
+
+        var window = Math.Min(session.SampleRate, buffered);
+        double sumSq = 0;
+        for (var i = buffered - window; i < buffered; i++)
+        {
+            var value = session.Buffers[0][i] / 32768.0;
+            sumSq += value * value;
+        }
+
+        var rms = Math.Sqrt(sumSq / window);
+        return rms < 0.01;
+    }
+
+    static async Task FlushLiveSegmentAsync(NetworkStream stream, LiveSession session, bool fromFinalize = false, bool speechFinal = false)
+    {
+        var frames = session.Buffers[0].Count;
+        if (frames == 0)
+        {
+            return;
+        }
+
+        var duration = frames / (double)session.SampleRate;
+        var start = session.SegmentStartSec;
+        for (var ch = 0; ch < session.Channels; ch++)
+        {
+            var shorts = session.Buffers[ch];
+            if (shorts.Count == 0)
+            {
+                continue;
+            }
+
+            string text;
+            try
+            {
+                var samples = ResampleTo16k(shorts, session.SampleRate);
+                text = session.UseLocal
+                    ? await TranscribeLocalPianissimoSamplesAsync(samples, session.Hint)
+                    : await TranscribeViaTypeWhisperAsync(SamplesToWavBytes(samples), $"live-ch{ch}.wav", session.Engine, session.Model, session.Hint);
+            }
+            catch (Exception ex)
+            {
+                Log($"live segment ch{ch} failed: {ex.Message}");
+                continue;
+            }
+
+            if (string.IsNullOrWhiteSpace(text))
+            {
+                continue;
+            }
+
+            var words = new JsonArray();
+            var tokens = text.Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            for (var i = 0; i < tokens.Length; i++)
+            {
+                words.Add(new JsonObject
+                {
+                    ["word"] = tokens[i],
+                    ["start"] = start + duration * i / tokens.Length,
+                    ["end"] = start + duration * (i + 1) / tokens.Length,
+                    ["confidence"] = 0.9,
+                    ["speaker"] = null,
+                    ["punctuated_word"] = tokens[i],
+                    ["language"] = null,
+                });
+            }
+
+            var results = new JsonObject
+            {
+                ["type"] = "Results",
+                ["start"] = start,
+                ["duration"] = duration,
+                ["is_final"] = true,
+                ["speech_final"] = speechFinal,
+                ["from_finalize"] = fromFinalize,
+                ["channel"] = new JsonObject
+                {
+                    ["alternatives"] = new JsonArray
+                    {
+                        new JsonObject
+                        {
+                            ["transcript"] = text.Trim(),
+                            ["words"] = words,
+                            ["confidence"] = 0.9,
+                            ["languages"] = new JsonArray(),
+                        },
+                    },
+                },
+                ["metadata"] = new JsonObject
+                {
+                    ["request_id"] = session.RequestId,
+                    ["model_info"] = new JsonObject
+                    {
+                        ["name"] = session.Model,
+                        ["version"] = "bridge",
+                        ["arch"] = session.UseLocal ? "local" : "typewhisper",
+                    },
+                    ["model_uuid"] = session.ModelUuid,
+                },
+                ["channel_index"] = new JsonArray(ch, session.Channels),
+            };
+            await SendFrameAsync(stream, 0x1, JsonSerializer.SerializeToUtf8Bytes(results));
+            var utteranceEnd = new JsonObject
+            {
+                ["type"] = "UtteranceEnd",
+                ["channel"] = new JsonArray(ch),
+                ["last_word_end"] = start + duration,
+            };
+            await SendFrameAsync(stream, 0x1, JsonSerializer.SerializeToUtf8Bytes(utteranceEnd));
+            Log($"live ch{ch} segment start={start:0.0}s dur={duration:0.0}s chars={text.Trim().Length}");
+        }
+
+        foreach (var buffer in session.Buffers)
+        {
+            buffer.Clear();
+        }
+
+        session.SegmentStartSec += duration;
+    }
+
+    static float[] ResampleTo16k(List<short> shorts, int rate)
+    {
+        var mono = new float[shorts.Count];
+        for (var i = 0; i < shorts.Count; i++)
+        {
+            mono[i] = shorts[i] / 32768f;
+        }
+
+        if (rate == 16000 || mono.Length == 0)
+        {
+            return mono;
+        }
+
+        var outLength = (int)((long)mono.Length * 16000 / rate);
+        var resampled = new float[outLength];
+        for (var i = 0; i < outLength; i++)
+        {
+            var pos = i * (double)rate / 16000;
+            var lo = (int)pos;
+            var hi = Math.Min(lo + 1, mono.Length - 1);
+            var frac = (float)(pos - lo);
+            resampled[i] = mono[lo] * (1 - frac) + mono[hi] * frac;
+        }
+
+        return resampled;
+    }
+
+    static byte[] SamplesToWavBytes(float[] samples)
+    {
+        using var stream = new MemoryStream();
+        var dataBytes = samples.Length * 2;
+        using (var writer = new BinaryWriter(stream, Encoding.ASCII, leaveOpen: true))
+        {
+            writer.Write(Encoding.ASCII.GetBytes("RIFF"));
+            writer.Write(36 + dataBytes);
+            writer.Write(Encoding.ASCII.GetBytes("WAVEfmt "));
+            writer.Write(16);
+            writer.Write((short)1);
+            writer.Write((short)1);
+            writer.Write(16000);
+            writer.Write(32000);
+            writer.Write((short)2);
+            writer.Write((short)16);
+            writer.Write(Encoding.ASCII.GetBytes("data"));
+            writer.Write(dataBytes);
+            foreach (var sample in samples)
+            {
+                writer.Write((short)Math.Clamp((int)Math.Round(sample * 32767f), short.MinValue, short.MaxValue));
+            }
+        }
+
+        return stream.ToArray();
+    }
+
+    static async Task<(byte Opcode, byte[] Payload)?> ReadFrameAsync(NetworkStream stream)
+    {
+        var assembled = new List<byte>();
+        var opcode = (byte)0;
+        while (true)
+        {
+            var header = new byte[2];
+            if (!await ReadExactAsync(stream, header))
+            {
+                return null;
+            }
+
+            var fin = (header[0] & 0x80) != 0;
+            var frameOpcode = (byte)(header[0] & 0x0F);
+            var masked = (header[1] & 0x80) != 0;
+            long length = header[1] & 0x7F;
+            if (length == 126)
+            {
+                var ext = new byte[2];
+                if (!await ReadExactAsync(stream, ext))
+                {
+                    return null;
+                }
+
+                length = (ext[0] << 8) | ext[1];
+            }
+            else if (length == 127)
+            {
+                var ext = new byte[8];
+                if (!await ReadExactAsync(stream, ext))
+                {
+                    return null;
+                }
+
+                length = BinaryPrimitives.ReadInt64BigEndian(ext);
+            }
+
+            if (length > 16 * 1024 * 1024)
+            {
+                throw new InvalidOperationException($"WebSocket frame too large ({length} bytes).");
+            }
+
+            var mask = Array.Empty<byte>();
+            if (masked)
+            {
+                mask = new byte[4];
+                if (!await ReadExactAsync(stream, mask))
+                {
+                    return null;
+                }
+            }
+
+            var payload = new byte[length];
+            if (length > 0 && !await ReadExactAsync(stream, payload))
+            {
+                return null;
+            }
+
+            if (masked)
+            {
+                for (var i = 0; i < payload.Length; i++)
+                {
+                    payload[i] = (byte)(payload[i] ^ mask[i % 4]);
+                }
+            }
+
+            if (frameOpcode == 0x0)
+            {
+                assembled.AddRange(payload);
+            }
+            else
+            {
+                opcode = frameOpcode;
+                assembled.AddRange(payload);
+            }
+
+            if (fin)
+            {
+                return (opcode, assembled.ToArray());
+            }
+        }
     }
 
     static async Task<bool> ReadExactAsync(NetworkStream stream, Memory<byte> buffer)

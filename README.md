@@ -82,12 +82,12 @@ Slik gjør du det:
    - API-nøkkel: *(tom)*
    - Model being used: `pianissimo-no` (Pianissimo, lokalt) eller `rumble-2-flash` (via TypeWhisper) —
      modellnavnet styrer backend per opptak, uten restart av broen.
-3. Test med et kort opptak (20–30 s norsk) og stopp. Teksten kommer **etter** opptaket
-   (begge modellene er batch-modeller, ingen live-tekst og ingen taleretiketter).
-   Broen aksepterer Anarlogs live-WebSocket-forsøk og holder den åpen uten å sende
-   live-resultater, så etter-opptak-transkriberingen går som normalt; dersom din
-   Anarlog-versjon likevel venter på live-resultater, høyreklikk på Transcript →
-   *Re-transcribe* etter stopping (det bruker samme batch-endepunkt).
+3. **Pseudo-live under møtet:** Broen aksepterer Anarlogs live-WebSocket, transkriberer
+   lyden i intervaller (standard 20 s, `-LiveInterval 5–120`; også ved stille punkter)
+   og sender ferdige resultater underveis — teksten dukker opp i blokker i Anarlog mens
+   møtet går, med batch-modellens kvalitet (ord-tidsstempler er tilnærmet jevnt fordelt
+   per segment). Ingen taleretiketter. Etter-recording-batch fungerer som før hvis din
+   bygg venter på den (høyreklikk på Transcript → *Re-transcribe* bruker samme endepunkt).
    Stereo opptak (mikrofon + annen lyd) splittes i to kanaler hvis `ffmpeg` er på PATH
    (`winget install Gyan.FFmpeg`); uten ffmpeg mikses stereo ned i broen (krever WAV).
 4. Feilsøking: 502 fra broen = backend nås ikke (for Rumble: sjekk at TypeWhisper kjører,
